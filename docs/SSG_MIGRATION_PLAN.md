@@ -1,244 +1,229 @@
 # SSG Migration Plan
 
-## Goal
+## Strategy Overview
 
-Stand up a fully static site at a new subdomain (`beta.dgrebb.com`), prove it works, then cut over `www` and apex.
-
-## Target Architecture
+**Keep production CMS running** while we build the static pipeline. The current Strapi on ECS/RDS continues serving API endpoints for builds until we're fully cut over.
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│                  Final Architecture                      │
-├─────────────────────────────────────────────────────────┤
-│                                                         │
-│   GitHub Actions                                        │
-│   ┌─────────────────────────────────────────────────┐  │
-│   │ 1. Checkout repo                                │  │
-│   │ 2. Start Strapi + SQLite (local container)     │  │
-│   │ 3. Seed content from repo                      │  │
-│   │ 4. Build SvelteKit (fetches from localhost)    │  │
-│   │ 5. Upload build/ to S3                         │  │
-│   │ 6. Invalidate CloudFront cache                 │  │
-│   └─────────────────────────────────────────────────┘  │
-│                          │                              │
-│                          ▼                              │
-│   ┌─────────────────────────────────────────────────┐  │
-│   │              S3 Bucket                          │  │
-│   │  /index.html                                    │  │
-│   │  /post/my-article/index.html                   │  │
-│   │  /_app/immutable/...                           │  │
-│   │  /uploads/image.jpg  ◄── assets baked in       │  │
-│   └─────────────────────────────────────────────────┘  │
-│                          │                              │
-│                          ▼                              │
-│   ┌─────────────────────────────────────────────────┐  │
-│   │           CloudFront Distribution               │  │
-│   │  - HTTPS termination                           │  │
-│   │  - Edge caching                                │  │
-│   │  - Security headers                            │  │
-│   │  - Custom domain (www.dgrebb.com)              │  │
-│   └─────────────────────────────────────────────────┘  │
-│                                                         │
-│   DELETED: ECS, ALB, RDS, VPC                          │
-│                                                         │
-└─────────────────────────────────────────────────────────┘
-```
+CURRENT STATE                         TARGET STATE
+─────────────────────────────────────────────────────────────────────
+                                      
+┌──────────────┐                      ┌──────────────┐
+│   Route53    │                      │   Route53    │
+│ www.dgrebb   │                      │ www.dgrebb   │
+└──────┬───────┘                      └──────┬───────┘
+       │                                     │
+       ▼                                     ▼
+┌──────────────┐  ┌──────────────┐    ┌──────────────┐
+│  CloudFront  │  │  CloudFront  │    │  CloudFront  │ (single)
+│  (www)       │  │  (uploads)   │    │  (www+assets)│
+└──────┬───────┘  └──────┬───────┘    └──────┬───────┘
+       │                 │                   │
+       ▼                 ▼                   ▼
+┌──────────────┐  ┌──────────────┐    ┌──────────────┐
+│  S3 (static) │  │  S3 (media)  │    │  S3 (single) │
+└──────────────┘  └──────────────┘    │  HTML+assets │
+                                      └──────────────┘
+┌─────────────────────────────────┐
+│           VPC                    │   ← DELETED
+│  ALB → ECS Fargate → RDS        │
+│  (Strapi)      (PostgreSQL)     │
+└─────────────────────────────────┘
 
-## Key Decisions
-
-### Same S3 bucket for assets and SSG?
-
-**Yes, recommended.** 
-
-During build:
-1. Strapi exports content + copies uploads to `static/uploads/`
-2. SvelteKit builds with assets already in place
-3. Everything uploads to single S3 bucket
-
-Benefits:
-- Simpler deployment (one sync)
-- No CORS issues
-- No separate CDN for uploads
-- Atomic deploys (content + assets together)
-
-### Do we still need CloudFront?
-
-**Yes, but only one distribution.**
-
-S3 website hosting doesn't support:
-- HTTPS on custom domains
-- Security headers
-- Edge caching
-
-CloudFront provides all of these. We keep one distribution, delete the uploads CDN.
-
-### What about the current uploads CDN bucket?
-
-Keep it temporarily for backward compatibility during migration. Old posts may reference `cdn.dgrebb.com/uploads/...`. Options:
-1. Rewrite URLs during build to use relative paths
-2. Keep uploads CDN pointing to same bucket (or redirect)
-3. After full migration, update all URLs and delete
-
----
-
-## Phase 1: Content Export Setup
-
-### 1.1 Export Strapi Content
-
-```bash
-# In back/ directory
-npx strapi export --no-encrypt -f content-export
-```
-
-This creates `content-export.tar.gz` with:
-- All content types as JSON
-- Media files
-
-### 1.2 Create Content Repository Structure
-
-```
-/content/
-  /data/
-    posts.json
-    categories.json
-    cv-experiences.json
-    ...
-  /uploads/
-    image1.jpg
-    image2.png
-    ...
-```
-
-### 1.3 Update SvelteKit Data Fetching
-
-Create adapter to read from local JSON instead of API:
-
-```javascript
-// src/lib/api/content.js
-import posts from '$content/data/posts.json';
-
-export function getPosts() {
-  return posts;
-}
-
-// OR keep API calls but point to localhost during build
-const API_URL = import.meta.env.DEV 
-  ? 'http://localhost:1337'
-  : 'http://localhost:1337'; // Same - Strapi runs during build
+Monthly: ~$50-85                      Monthly: ~$3-6
 ```
 
 ---
 
-## Phase 2: Local Build Pipeline
+## What We're Keeping vs Deleting
 
-### 2.1 Docker Compose for Build
+### KEEP
+| Resource | Why |
+|----------|-----|
+| **S3** (1 bucket) | Static site + assets |
+| **CloudFront** (1 distribution) | HTTPS, caching, security headers, video delivery |
+| **Route53** | DNS |
+| **ACM certs** | TLS |
+| **Terraform state bucket** | State management |
 
-```yaml
-# docker-compose.build.yml
-services:
-  strapi:
-    build: ./back
-    environment:
-      DATABASE_CLIENT: sqlite
-      DATABASE_FILENAME: .tmp/data.db
-    volumes:
-      - ./content/data:/app/.tmp/data
-      - ./content/uploads:/app/public/uploads
-    ports:
-      - "1337:1337"
-```
-
-### 2.2 Build Script
-
-```bash
-#!/bin/bash
-# scripts/build-ssg.sh
-
-# Start Strapi with SQLite
-docker compose -f docker-compose.build.yml up -d strapi
-
-# Wait for Strapi to be ready
-until curl -s http://localhost:1337/_health > /dev/null; do
-  sleep 2
-done
-
-# Build SvelteKit
-cd front && pnpm build
-
-# Copy uploads to build output
-cp -r ../content/uploads ./build/uploads/
-
-# Stop Strapi
-docker compose -f docker-compose.build.yml down
-```
-
-### 2.3 Test Locally
-
-```bash
-./scripts/build-ssg.sh
-cd front && pnpm preview
-# Visit http://localhost:4173
-```
+### DELETE (after cutover)
+| Resource | Current Cost |
+|----------|-------------|
+| RDS PostgreSQL | ~$15-25/mo |
+| ECS Fargate | ~$10-20/mo |
+| ALB | ~$16-25/mo |
+| VPC + subnets | minimal |
+| Security groups | $0 |
+| 2nd CloudFront (uploads) | ~$2-5/mo |
+| 2nd S3 bucket (uploads) | ~$1/mo |
 
 ---
 
-## Phase 3: Beta Infrastructure (Terraform)
+## Work Streams
 
-### 3.1 Create Beta S3 Bucket
+### Stream A: Build Pipeline (SvelteKit → S3)
+
+Build the static generation pipeline that fetches from existing prod CMS.
+
+```
+GitHub Actions
+     │
+     ├─► Checkout repo
+     ├─► Install deps (pnpm)
+     ├─► Build SvelteKit
+     │      └─► Fetches from https://cms.dgrebb.com (existing prod)
+     ├─► Sync build/ to S3
+     └─► Invalidate CloudFront
+```
+
+**Tasks:**
+- [ ] A1. Create new S3 bucket for beta site
+- [ ] A2. Create CloudFront distribution for beta.dgrebb.com
+- [ ] A3. Create ACM cert for beta.dgrebb.com
+- [ ] A4. Create Route53 record for beta.dgrebb.com
+- [ ] A5. Create GitHub Actions workflow for SSG deploy
+- [ ] A6. Test: push triggers build, site appears at beta.dgrebb.com
+
+### Stream B: Asset Migration
+
+Get uploads/media into the static build.
+
+**Option 1: Bake into build** (recommended for your content volume)
+```
+Build step:
+  1. Fetch all media URLs from Strapi
+  2. Download to front/static/uploads/
+  3. Rewrite content URLs: cdn.dgrebb.com/uploads/* → /uploads/*
+  4. Build includes everything
+```
+
+**Option 2: Keep separate CDN for video**
+```
+Large videos stay on cdn.dgrebb.com
+Images bake into static build
+```
+
+**Tasks:**
+- [ ] B1. Audit current uploads (count, total size, video vs images)
+- [ ] B2. Create build script to download/sync uploads
+- [ ] B3. Update URL rewriting in build process
+- [ ] B4. Decide: video on separate CDN or baked in?
+
+### Stream C: DNS Cutover
+
+Swap www and apex to point at new static infrastructure.
+
+**Tasks:**
+- [ ] C1. Validate beta site thoroughly (checklist below)
+- [ ] C2. Update CloudFront aliases: add www.dgrebb.com, dgrebb.com
+- [ ] C3. Update Route53 A records for www and apex
+- [ ] C4. Invalidate CloudFront cache
+- [ ] C5. Monitor for 24-48 hours
+
+### Stream D: Teardown Old Infrastructure
+
+After cutover is stable, remove old resources.
+
+**Tasks:**
+- [ ] D1. Backup RDS (final snapshot)
+- [ ] D2. Export Strapi content (backup for future)
+- [ ] D3. Scale ECS service to 0
+- [ ] D4. terraform destroy containers module
+- [ ] D5. terraform destroy database module
+- [ ] D6. terraform destroy scaling module (ALB)
+- [ ] D7. Clean up VPC resources
+- [ ] D8. Remove old uploads CDN + bucket (if not keeping for video)
+
+---
+
+## Detailed Steps
+
+### A1-A4: Beta Infrastructure (Terraform)
+
+Create `_tf/beta/` directory:
 
 ```hcl
 # _tf/beta/main.tf
-resource "aws_s3_bucket" "beta" {
-  bucket = "beta.dgrebb.com"
+
+locals {
+  domain        = "beta.dgrebb.com"
+  dashed_domain = "beta-dgrebb-com"
 }
 
-resource "aws_s3_bucket_website_configuration" "beta" {
-  bucket = aws_s3_bucket.beta.id
+# S3 Bucket
+resource "aws_s3_bucket" "static" {
+  bucket = local.dashed_domain
+}
+
+resource "aws_s3_bucket_policy" "static" {
+  bucket = aws_s3_bucket.static.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "CloudFrontAccess"
+      Effect    = "Allow"
+      Principal = { Service = "cloudfront.amazonaws.com" }
+      Action    = "s3:GetObject"
+      Resource  = "${aws_s3_bucket.static.arn}/*"
+      Condition = {
+        StringEquals = {
+          "AWS:SourceArn" = aws_cloudfront_distribution.static.arn
+        }
+      }
+    }]
+  })
+}
+
+# CloudFront Origin Access Control
+resource "aws_cloudfront_origin_access_control" "static" {
+  name                              = local.dashed_domain
+  origin_access_control_origin_type = "s3"
+  signing_behavior                  = "always"
+  signing_protocol                  = "sigv4"
+}
+
+# ACM Certificate (must be in us-east-1)
+resource "aws_acm_certificate" "beta" {
+  provider          = aws.us_east_1
+  domain_name       = local.domain
+  validation_method = "DNS"
   
-  index_document { suffix = "index.html" }
-  error_document { key = "404/index.html" }
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
-resource "aws_s3_bucket_public_access_block" "beta" {
-  bucket = aws_s3_bucket.beta.id
-  
-  block_public_acls       = true
-  block_public_policy     = true
-  ignore_public_acls      = true
-  restrict_public_buckets = true
-}
-```
-
-### 3.2 Create Beta CloudFront Distribution
-
-```hcl
-resource "aws_cloudfront_distribution" "beta" {
+# CloudFront Distribution
+resource "aws_cloudfront_distribution" "static" {
   enabled             = true
   default_root_object = "index.html"
-  aliases             = ["beta.dgrebb.com"]
+  aliases             = [local.domain]
   price_class         = "PriceClass_100"
   
   origin {
-    domain_name = aws_s3_bucket.beta.bucket_regional_domain_name
-    origin_id   = "S3-beta"
-    
-    s3_origin_config {
-      origin_access_identity = aws_cloudfront_origin_access_identity.beta.cloudfront_access_identity_path
-    }
+    domain_name              = aws_s3_bucket.static.bucket_regional_domain_name
+    origin_id                = "S3"
+    origin_access_control_id = aws_cloudfront_origin_access_control.static.id
   }
   
   default_cache_behavior {
-    allowed_methods        = ["GET", "HEAD"]
+    allowed_methods        = ["GET", "HEAD", "OPTIONS"]
     cached_methods         = ["GET", "HEAD"]
-    target_origin_id       = "S3-beta"
+    target_origin_id       = "S3"
     viewer_protocol_policy = "redirect-to-https"
     compress               = true
     
-    # Use managed cache policy
-    cache_policy_id = "658327ea-f89d-4fab-a63d-7e88639e58f6" # CachingOptimized
+    cache_policy_id          = "658327ea-f89d-4fab-a63d-7e88639e58f6" # CachingOptimized
+    origin_request_policy_id = "88a5eaf4-2fd4-4709-b370-b4c650ea3fcf" # CORS-S3Origin
   }
   
-  # Custom 404 handling
+  # SPA fallback - try /path/index.html
+  custom_error_response {
+    error_code         = 403
+    response_code      = 200
+    response_page_path = "/index.html"
+  }
+  
   custom_error_response {
     error_code         = 404
     response_code      = 404
@@ -255,187 +240,179 @@ resource "aws_cloudfront_distribution" "beta" {
     geo_restriction { restriction_type = "none" }
   }
 }
-```
 
-### 3.3 DNS Record
-
-```hcl
+# Route53 Record
 resource "aws_route53_record" "beta" {
   zone_id = data.aws_route53_zone.main.zone_id
-  name    = "beta.dgrebb.com"
+  name    = local.domain
   type    = "A"
   
   alias {
-    name                   = aws_cloudfront_distribution.beta.domain_name
-    zone_id                = aws_cloudfront_distribution.beta.hosted_zone_id
+    name                   = aws_cloudfront_distribution.static.domain_name
+    zone_id                = aws_cloudfront_distribution.static.hosted_zone_id
     evaluate_target_health = false
   }
 }
+
+output "cloudfront_distribution_id" {
+  value = aws_cloudfront_distribution.static.id
+}
+
+output "s3_bucket" {
+  value = aws_s3_bucket.static.id
+}
 ```
 
----
-
-## Phase 4: GitHub Actions CI/CD
-
-### 4.1 Deploy Workflow
+### A5: GitHub Actions Deploy Workflow
 
 ```yaml
 # .github/workflows/deploy-ssg.yml
-name: Deploy SSG
+name: 🚀 Deploy SSG
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
+env:
+  NODE_VERSION: 24
+  PNPM_VERSION: 11
+  # Point at existing prod CMS during transition
+  API_URL: https://cms.dgrebb.com
+
 jobs:
   build-deploy:
     runs-on: ubuntu-latest
-    
-    services:
-      strapi:
-        image: ghcr.io/${{ github.repository }}/strapi:latest
-        ports:
-          - 1337:1337
-        env:
-          DATABASE_CLIENT: sqlite
+    environment: beta  # or production later
     
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
       
-      - uses: pnpm/action-setup@v4
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
         with:
-          version: 11
+          version: ${{ env.PNPM_VERSION }}
       
-      - uses: actions/setup-node@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
+          cache-dependency-path: front/pnpm-lock.yaml
       
-      - name: Wait for Strapi
-        run: |
-          until curl -s http://localhost:1337/_health; do
-            sleep 2
-          done
-      
-      - name: Install & Build
+      - name: Install dependencies
         working-directory: front
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm build
+        run: pnpm install --frozen-lockfile
       
-      - name: Sync to S3
-        run: |
-          aws s3 sync front/build s3://beta.dgrebb.com \
-            --delete \
-            --cache-control "max-age=31536000,immutable" \
-            --exclude "*.html" \
-            --exclude "sitemap.xml"
-          
-          # HTML files with shorter cache
-          aws s3 sync front/build s3://beta.dgrebb.com \
-            --cache-control "max-age=3600" \
-            --include "*.html" \
-            --include "sitemap.xml"
+      - name: Build
+        working-directory: front
+        run: pnpm build
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_REGION: us-east-1
+          API_URL: ${{ env.API_URL }}
+      
+      - name: Configure AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+      
+      - name: Deploy to S3
+        run: |
+          # Immutable assets (hashed filenames)
+          aws s3 sync front/build/_app s3://${{ vars.S3_BUCKET }}/_app \
+            --delete \
+            --cache-control "max-age=31536000,immutable"
+          
+          # HTML and other files
+          aws s3 sync front/build s3://${{ vars.S3_BUCKET }} \
+            --delete \
+            --cache-control "max-age=0,must-revalidate" \
+            --exclude "_app/*"
       
       - name: Invalidate CloudFront
         run: |
           aws cloudfront create-invalidation \
-            --distribution-id ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }} \
+            --distribution-id ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }} \
             --paths "/*"
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_REGION: us-east-1
 ```
 
 ---
 
-## Phase 5: Validation & Cutover
+## Validation Checklist (Stream C1)
 
-### 5.1 Validate Beta Site
+Before DNS cutover, verify at beta.dgrebb.com:
 
-- [ ] All pages render correctly
-- [ ] Images load from `/uploads/`
-- [ ] Navigation works
+### Functionality
+- [ ] Homepage loads
+- [ ] All navigation links work
+- [ ] Blog posts render with content
+- [ ] CV/portfolio pages render
+- [ ] Images load correctly
+- [ ] Videos play (if applicable)
 - [ ] 404 page works
-- [ ] HTTPS works
-- [ ] Security headers present
-- [ ] Performance acceptable (Lighthouse)
+- [ ] Category/tag pages work
 
-### 5.2 Update URL References
+### Technical
+- [ ] HTTPS working (valid cert)
+- [ ] Security headers present (CSP, HSTS, etc.)
+- [ ] No mixed content warnings
+- [ ] No console errors
+- [ ] Lighthouse score acceptable
+- [ ] Mobile responsive
 
-Search and replace in content:
-- `cdn.dgrebb.com/uploads/` → `/uploads/`
-- `stg.cdn.dgrebb.com/uploads/` → `/uploads/`
-
-### 5.3 Cutover Steps
-
-1. Update CloudFront aliases: `beta.dgrebb.com` → `www.dgrebb.com`, `dgrebb.com`
-2. Update Route53 records for www and apex
-3. Invalidate CloudFront cache
-4. Test production URLs
-5. Monitor for errors
-
-### 5.4 Teardown Old Infrastructure
-
-After successful cutover and monitoring period:
-
-```bash
-# Order matters - dependencies first
-terraform destroy -target=module.containers
-terraform destroy -target=module.database
-terraform destroy -target=module.scaling
-terraform destroy -target=module.uploads_cdn
-terraform destroy -target=module.uploads_cdn_bucket
-# Keep: www_cdn, www_cdn_bucket, network (DNS), state
-```
-
----
-
-## Cost Comparison
-
-| Item | Current | After Migration |
-|------|---------|-----------------|
-| RDS db.t3.micro | ~$15-25/mo | $0 |
-| ECS Fargate | ~$10-20/mo | $0 |
-| ALB | ~$16-25/mo | $0 |
-| CloudFront (2 distributions) | ~$5-10/mo | ~$2-5/mo (1 dist) |
-| S3 (3 buckets) | ~$1-3/mo | ~$0.50-1/mo (1 bucket) |
-| **Total** | **~$47-83/mo** | **~$3-6/mo** |
-
-**Savings: ~$40-80/month ($500-950/year)**
+### SEO
+- [ ] Meta tags present
+- [ ] sitemap.xml accessible
+- [ ] robots.txt correct
 
 ---
 
 ## Timeline
 
-| Phase | Description | Effort |
-|-------|-------------|--------|
-| 1 | Content export & repo structure | 2-4 hours |
-| 2 | Local build pipeline | 2-4 hours |
-| 3 | Beta infrastructure (TF) | 1-2 hours |
-| 4 | GitHub Actions workflow | 1-2 hours |
-| 5 | Validation & cutover | 1-2 hours |
-| **Total** | | **7-14 hours** |
+| Stream | Task | Dependency | Effort |
+|--------|------|------------|--------|
+| A | Beta infrastructure | None | 2-3 hours |
+| A | GHA workflow | A infra | 1-2 hours |
+| B | Asset migration | A workflow | 2-4 hours |
+| C | Validation | A+B complete | 1-2 hours |
+| C | DNS cutover | Validation pass | 30 min |
+| D | Teardown | C stable 24-48h | 1-2 hours |
+
+**Total: ~8-14 hours of work, spread over a few sessions**
 
 ---
 
-## Open Questions
+## Future: CMS Strategy
 
-1. **Content editing workflow**: How do we edit content after migration?
-   - Option A: Edit JSON/Markdown files directly in repo
-   - Option B: Run Strapi locally, export, commit
-   - Option C: Move to git-based CMS (Keystatic, TinaCMS)
+Once static pipeline is working, decide on CMS future:
 
-2. **Image optimization**: Should we process images during build?
-   - Could use sharp/imagetools to generate responsive sizes
-   - Or keep as-is for simplicity
+| Option | Pros | Cons |
+|--------|------|------|
+| **Keep Strapi on cheap hosting** (Fly.io, Railway) | Familiar UI, minimal changes | Still paying ~$5-15/mo |
+| **Run Strapi locally only** | Free, full control | Must have laptop to edit |
+| **Export to JSON, edit files** | Free, version controlled | No UI for relationships |
+| **Move to git-based CMS** (Keystatic, TinaCMS) | UI + git + free | Migration effort |
 
-3. **Preview deploys**: Do we want preview URLs for PRs?
-   - Could deploy to `pr-123.beta.dgrebb.com`
-   - Requires additional CloudFront/S3 setup
+This decision can wait until after the static pipeline is proven.
+
+---
+
+## Quick Reference: What's What
+
+```
+CURRENT INFRA (keep running during migration)
+├── cms.dgrebb.com      → ALB → ECS Fargate → RDS
+├── cdn.dgrebb.com      → CloudFront → S3 (uploads)
+├── www.dgrebb.com      → CloudFront → S3 (static site)
+└── reports.dgrebb.com  → CloudFront → S3 (reports)
+
+NEW INFRA (build this)
+└── beta.dgrebb.com     → CloudFront → S3 (SSG + assets)
+
+AFTER CUTOVER (delete old)
+├── ALB, ECS, RDS, VPC  → DELETE
+├── cdn.dgrebb.com      → DELETE (or keep for video)
+└── www.dgrebb.com      → Point to new S3
+```
