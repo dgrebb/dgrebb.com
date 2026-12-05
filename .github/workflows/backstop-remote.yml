@@ -34,6 +34,9 @@ jobs:
           sparse-checkout: |
             .github/actions
             _ci
+            pnpm-workspace.yaml
+            pnpm-lock.yaml
+            package.json
 
       - name: 🛢 Install Dependencies
         uses: ./.github/actions/install-cache-deps
