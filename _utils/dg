@@ -3,7 +3,7 @@ export DGPATH=$(dirname $(realpath /usr/local/bin/dg))
 source $DGPATH/_scripts/functions.sh
 
 showHelp() {
-    printf "${NC}$(basename "$0") [-h] [ d db dbl drb drbl r f cms tf] -- cli to manage dgrebb.com\n
+    printf "${NC}$(basename "$0") [-h] [ d db dbl drb drbl r f cms tf tofu] -- cli to manage dgrebb.com\n
     -h                      show this help text
     cms                     interact with strapi sans docker
     f | front               frontend run/build commands
@@ -14,7 +14,8 @@ showHelp() {
     drbl                    rebuild docker images to run locally
     dp                      push docker image
     r | run                 run local docker image
-    tf                      run terraform commands
+    tf                      run terraform commands (old infrastructure)
+    tofu                    run opentofu commands (v3 infrastructure)
     \n\n"
 }
 
@@ -48,6 +49,10 @@ while test "$1" != --; do
         ;;
     tf | terraform)
         /bin/bash $DGPATH/_scripts/terraform.sh $2 $3 $4 $5 $6
+        break
+        ;;
+    tofu | opentofu)
+        /bin/bash $DGPATH/_scripts/opentofu.sh $2 $3 $4 $5 $6
         break
         ;;
     b | bump)
