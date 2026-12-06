@@ -1,0 +1,145 @@
+name: 🙈 BackstopJS V3 Migration
+run-name: "V3 ${{ inputs.env == 'prd' && 'PRD' || 'STG' }} - BackstopJS Migration Test"
+
+on:
+  workflow_call:
+    inputs:
+      env:
+        description: "Target v3 environment (stg or prd)"
+        type: string
+        required: true
+    secrets:
+      GH_WORKFLOW_TOKEN:
+        required: true
+      AWS_S3_BUCKET_REPORTS:
+        required: true
+      AWS_ACCESS_KEY_ID:
+        required: true
+      AWS_SECRET_ACCESS_KEY:
+        required: true
+      AWS_REGION:
+        required: true
+      REPORTS_DISTRIBUTION:
+        required: true
+  workflow_dispatch:
+    inputs:
+      env:
+        description: "Target v3 environment"
+        required: true
+        default: "stg"
+        type: choice
+        options:
+          - stg
+          - prd
+
+permissions:
+  checks: write
+  contents: write
+  pull-requests: write
+
+env:
+  BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
+  NODE_VERSION: 20
+
+jobs:
+  backstop-v3:
+    name: 🙈 BackstopJS V3
+    runs-on: ubuntu-latest
+    environment:
+      name: v3-${{ inputs.env }}
+
+    concurrency:
+      group: backstop-v3-${{ inputs.env }}
+      cancel-in-progress: false
+
+    env:
+      DEPLOY_ENV: ${{ inputs.env }}
+
+    steps:
+      - name: 𐂷 Checkout
+        uses: actions/checkout@v4
+        with:
+          repository: dgrebb/dgrebb.com
+          ref: ${{ github.ref }}
+          token: ${{ github.token }}
+          fetch-depth: 1
+          sparse-checkout: |
+            .github/actions
+            _ci
+
+      - name: 🛢 Install Dependencies
+        uses: ./.github/actions/install-cache-deps
+        with:
+          WORKSPACE_ROOT: _ci/backstop
+          BROWSER_BINARIES: true
+
+      - name: 🔥 Warmup Cache (V3)
+        run: |
+          V3_DOMAIN="${{ inputs.env == 'prd' && 'v3.dgrebb.com' || 'v3.stg.dgrebb.com' }}"
+          echo "Warming up $V3_DOMAIN"
+          curl -s -o /dev/null "$V3_DOMAIN" || true
+          curl -s -o /dev/null "$V3_DOMAIN/posts" || true
+          curl -s -o /dev/null "$V3_DOMAIN/cv" || true
+
+      - name: 👀 Testing V3 Against ${{ inputs.env == 'prd' && 'PRD' || 'STG' }} References
+        id: backstop
+        continue-on-error: true
+        run: cd _ci/backstop && pnpm exec playwright install && ENV=$DEPLOY_ENV pnpm test.v3.gh
+
+      - name: Summarize Failures
+        if: steps.backstop.outcome != 'success'
+        env:
+          REPORT_PATH: v3-${{ inputs.env }}
+        run: |
+          cd _ci/backstop
+          echo "# V3 Migration Backstop Summary" >> $GITHUB_STEP_SUMMARY
+          echo "Testing **v3.${{ inputs.env == 'prd' && '' || 'stg.' }}dgrebb.com** against **${{ inputs.env == 'prd' && 'www' || 'stg' }}.dgrebb.com** references" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "## 📋 <a href=\"http://${{ vars.REPORTS_DOMAIN }}/backstop/html_report/gh-$REPORT_PATH/\" target=\"_blank\">View Report</a>" >> $GITHUB_STEP_SUMMARY
+          FAIL_TABLE=$(./_utils/parse-report.sh ${{ vars.REPORTS_DOMAIN }} $REPORT_PATH)
+          echo $FAIL_TABLE >> $GITHUB_STEP_SUMMARY
+
+      - name: Summarize Success
+        if: steps.backstop.outcome == 'success'
+        env:
+          REPORT_PATH: v3-${{ inputs.env }}
+        run: |
+          echo "# V3 Migration Backstop Summary" >> $GITHUB_STEP_SUMMARY
+          echo "Testing **v3.${{ inputs.env == 'prd' && '' || 'stg.' }}dgrebb.com** against **${{ inputs.env == 'prd' && 'www' || 'stg' }}.dgrebb.com** references" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "## 📋 <a href=\"http://${{ vars.REPORTS_DOMAIN }}/backstop/html_report/gh-$REPORT_PATH/\" target=\"_blank\">View Report</a>" >> $GITHUB_STEP_SUMMARY
+          echo "## 100% Passing Visual Regression!" >> $GITHUB_STEP_SUMMARY
+          echo "### 🥳 V3 migration looking good!" >> $GITHUB_STEP_SUMMARY
+
+      - name: ⬆ Uploading Test Report
+        id: upload
+        if: always()
+        uses: jakejarvis/s3-sync-action@master
+        with:
+          args: --acl public-read --follow-symlinks --delete --cache-control max-age=2853200,public
+        env:
+          AWS_S3_BUCKET: ${{ secrets.AWS_S3_BUCKET_REPORTS }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          SOURCE_DIR: "_ci/backstop/bd/"
+          DEST_DIR: "backstop"
+
+      - name: ∅ Invalidate CloudFront
+        uses: chetan/invalidate-cloudfront-action@v2
+        env:
+          DISTRIBUTION: ${{ secrets.REPORTS_DISTRIBUTION }}
+          PATHS: "/*"
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+      - name: 🛟 Saving Artifact
+        if: steps.backstop.outcome != 'success'
+        env:
+          REPORT_PATH: v3-${{ inputs.env }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: backstop-v3-report
+          retention-days: 3
+          path: _ci/backstop/bd/bitmaps_test/gh-${{ env.REPORT_PATH }}

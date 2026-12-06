@@ -1,4 +1,4 @@
-const { ID, envDir, allViewports } = require('./scenarios/vars.js');
+const { ID, envDir, refDir, allViewports } = require('./scenarios/vars.js');
 const { homepage, privacy, posts, post, cats, cv } = require('./scenarios');
 
 let scenarios = [
@@ -28,7 +28,8 @@ let scenarios = [
 let captureLimit = 15;
 let compareLimit = 100;
 
-if (process.env.ENVIRONMENT.includes('gh-')) {
+const env = process.env.ENVIRONMENT || '';
+if (env.includes('gh-')) {
   captureLimit = 6;
   compareLimit = 50;
 }
@@ -39,7 +40,7 @@ module.exports = {
   onReadyScript: 'playwright/onReady.js',
   scenarios,
   paths: {
-    bitmaps_reference: `bd/bitmaps_reference/${envDir}`,
+    bitmaps_reference: `bd/bitmaps_reference/${refDir}`,
     bitmaps_test: `bd/bitmaps_test/${envDir}`,
     engine_scripts: 'scripts',
     html_report: `bd/html_report/${envDir}`,
