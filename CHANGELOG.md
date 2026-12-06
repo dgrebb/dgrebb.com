@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.2.4] - 2026-12-06
+
+### 🐛 Bug Fixes
+
+- ***(docker)*** Bypass broken corepack for CMS image startup
+
 ## [4.2.3] - 2024-08-27
 
 ### 🐛 Bug Fixes
