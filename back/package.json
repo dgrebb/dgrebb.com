@@ -30,7 +30,7 @@
     "strapi-plugin-config-sync": "^1.2.5"
   },
   "engines": {
-    "node": ">=16.0.0 <=20.x.x",
+    "node": ">=16.0.0 <=20",
     "npm": ">=6.0.0",
     "pnpm": ">= 8.14.1"
   },
